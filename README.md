@@ -32,6 +32,10 @@ servers **the hub gives to its sessions** and says so once, before a session get
    goes only to https (http - only to localhost / 127.0.0.1), never to an address with a login in it, never to an
    address other than the one the login was stored for, and a redirect is not followed (the Authorization header
    would travel with it): a 3xx answer is "later".
+   Claude Design (`https://api.anthropic.com/v1/design/…`) has no login of its own in the credentials: Claude Code
+   signs in to it with its own login when that has the design scope, otherwise with the `designOauth` slot next to it,
+   and refreshes it itself. The plugin reads the same (0.14.2), so a working Claude Design is no "never logged in"; a
+   missing one is fixed with `/design-login` in Claude Code.
 2. The access has expired and a refresh token exists: Claude Code refreshes it itself, under its own lock. The plugin asks
    `claude mcp get <server>` - this one server, at most once an hour while the stored login does not change, never for
    a one-time login (`one_time`, always includes `canva`, a setting only adds to it: a run killed in the middle of the

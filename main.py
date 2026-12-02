@@ -43,6 +43,9 @@ login in ~/.mcp-auth is read, never exchanged), program (any other stdio: skippe
 then goes at once to the log (stdout; the Hub Developer is not woken), to the owner only after owner_after_passes (2) more passes, never one
 auth-keeper holds (it tells the owner itself). Refreshing ahead is not done: `claude mcp get` does not refresh a live
 access, Claude Code keeps the login itself under mcp-refresh-*.lock.
+Claude Design (an http server on api.anthropic.com/v1/design/) has no mcpOAuth record: Claude Code signs in to it with the
+design scope of its own login (claudeAiOauth) or a separate designOauth slot of the same credentials, refreshed under
+.design_oauth_refresh.lock; the keeper reads that slot (0.14.2), and a lost one is fixed with /design-login.
 
 Settings - hub.json extensions[<plugin>]: every_minutes (15), warn_days (3), ignore ([names]), one_time ([names]),
 max_alarms (6 a day), ask_claude (true), net_check_minutes (5), stale_days (2), check_duplicates (false), cover (false), owner_after_passes (2), read_only ([names]), quiet_until (epoch or "YYYY-MM-DDTHH:MM" in the hub
@@ -90,6 +93,8 @@ RECHECK_ASYNC = True      # tests: the check after a click runs in the same thre
 LOCK = threading.Lock()   # one pass at a time: the loop and the check after a click write the same state
 NET_HOSTS = (("api.anthropic.com", 443), ("github.com", 443))
 KEYCHAIN = "Claude Code-credentials"
+DESIGN_PATH = "/v1/design/"   # Claude Design: Claude Code's own login with the design scope, not an mcpOAuth record
+DESIGN_SCOPE = "user:design:read"
 UA = "hub-mcp-keeper (mcp-remote compatible)"   # Cloudflare answers 403 "1010" to Python-urllib
 HELPER_TIMEOUT = 30       # a headersHelper run over this is killed: "later"
 STATES = ("ok", "lost", "later", "first", "skip")
@@ -149,6 +154,7 @@ STR = {
         "why_headers": "the server rejects the headers (HTTP {code})",
         "fix_headers": "renew the key of hub.json mcp.{name}.server",
         "fix_mcp": "/mcp in Claude Code -> {name}",
+        "fix_design": "/design-login in Claude Code",
         "first_line_fix": "\u2022 {name}: {fix}",
         "why_local": "a server on this machine: no login",
         "why_program": "a program with its own login: not started, not checked",
@@ -221,6 +227,7 @@ STR = {
         "why_headers": "сервер отвергает заголовки (HTTP {code})",
         "fix_headers": "обнови ключ в hub.json mcp.{name}.server",
         "fix_mcp": "/mcp в Claude Code -> {name}",
+        "fix_design": "/design-login в Claude Code",
         "first_line_fix": "\u2022 {name}: {fix}",
         "why_local": "сервер на этой машине: входа нет",
         "why_program": "программа со своим входом: не запускается, не проверяется",
@@ -542,6 +549,32 @@ def oauth_entries(blob):
         if isinstance(v, dict):
             out.setdefault(str(v.get("serverName") or str(k).split("|")[0]), v)
     return out
+
+
+def design_server(url):
+    """A Claude Design address (https, an anthropic.com host, the /v1/design/ path), as Claude Code tells it."""
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return False
+    return (p.scheme == "https" and (host == "anthropic.com" or host.endswith(".anthropic.com"))
+            and p.path.startswith(DESIGN_PATH))
+
+
+def design_entry(blob, url):
+    """The login Claude Code sends to a Claude Design server, as an entry like an mcpOAuth one: its own login when that
+    has the design scope, else the designOauth slot; {} - none."""
+    if not design_server(url):
+        return {}
+    for key, scoped in (("claudeAiOauth", True), ("designOauth", False)):
+        ent = (blob or {}).get(key)
+        if not isinstance(ent, dict) or not (ent.get("accessToken") or ent.get("refreshToken")):
+            continue
+        if scoped and DESIGN_SCOPE not in (ent.get("scopes") or []):
+            continue
+        return {**ent, "serverUrl": url}
+    return {}
 
 
 def plugin_servers():
@@ -1046,7 +1079,8 @@ def refresh_busy(now):
     """Claude Code refreshes an MCP login under ~/.claude/mcp-refresh-<key>.lock: while one is fresh somebody is in the
     middle of an exchange - the plugin does not start a second Claude Code next to it (a kill or a repeat of a one-time
     refresh loses the login)."""
-    for p in glob.glob(os.path.join(glob.escape(claude_dir()), "mcp-refresh-*.lock")):
+    root = glob.escape(claude_dir())
+    for p in glob.glob(os.path.join(root, "mcp-refresh-*.lock")) + glob.glob(os.path.join(root, ".design_oauth_refresh.lock")):
         try:
             if now - os.path.getmtime(p) < LOCK_FRESH:
                 return True
@@ -1082,17 +1116,18 @@ def checkup(conf, now, st, hub, hub_st, only=None):
     and where it cannot tell (a hub catalog server) - of the hub's live sessions. A headers server - its helper runs
     and the server is asked with those headers. first - never logged in while sessions wait for it (not a loss)."""
     ignore, had, cover = conf["ignore"], set(st.get("had") or []), conf.get("cover")
-    entries = oauth_entries(credentials())
+    blob = credentials()
+    entries = oauth_entries(blob)
     out, logged = {}, []
     catalog = set(catalog_servers()) if cover else None
     for name, url in sorted(served(hub_st, cover).items()):
         if ignored(name, ignore) or (only is not None and name not in only):
             continue
-        fix = login_fix(name, hub, catalog)
+        fix = tr("fix_design") if design_server(url) else login_fix(name, hub, catalog)
         if cover and url and local_url(url):   # a server on this machine (a desktop app): nothing to log in to
             out[name] = {"state": "skip", "why": tr("why_local"), "by": "local"}
             continue
-        ent = entries.get(name) or {}
+        ent = entries.get(name) or design_entry(blob, url)
         has = bool(ent.get("accessToken") or ent.get("refreshToken"))
         by = "conduit" if cover and short(name) in conf["read_only"] else "claude"
         if not has:

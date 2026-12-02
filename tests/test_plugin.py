@@ -917,6 +917,74 @@ class FirstLogin(Base):
         self.assertTrue(posts and "never logged in" in posts[-1], posts)
 
 
+class Design(Base):
+    """Claude Design signs in with Claude Code's own login (the design scope) or its designOauth slot, never an mcpOAuth
+    record: a live slot is no "first", an expired one goes the refresh way, none - /design-login."""
+
+    URL = "https://api.anthropic.com/v1/design/mcp"
+
+    def setUp(self):
+        super().setUp()
+        self.config({"mcp": {**{n: {"server": {"type": "http", "url": u}} for n, u in URLS.items()},
+                             "claude-design": {"server": {"type": "http", "url": self.URL}}}})
+        self.hub["sessions"]["worker"]["info"]["mcp"].append("claude-design")
+        self.hub["sessions"]["sleepy"]["info"]["mcp_auth"] = ["claude-design"]
+        self.probed = []
+        p = mock.patch.object(main, "probe", lambda ent: (self.probed.append(ent.get("serverUrl")),
+                                                          self.answer(ent.get("serverUrl")))[1])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def slot(self, key="designOauth", expires=NOW + 3600, **extra):
+        recs = read(os.environ["MCP_KEEPER_CREDS"])
+        recs[key] = {"accessToken": "d-acc", "refreshToken": "d-ref", "expiresAt": expires * 1000,
+                     "scopes": ["user:design:read", "user:design:write"], **extra}
+        write(os.environ["MCP_KEEPER_CREDS"], recs)
+
+    def test_a_live_design_slot_is_connected_not_first(self):
+        self.slot()
+        res = self.run_once()
+        self.assertEqual(res["servers"]["claude-design"], {"state": "ok"})
+        self.assertIn(self.URL, self.probed)
+        self.assertEqual((self.notes(), self.dev()), ([], []))
+
+    def test_also_in_cover(self):
+        self.config({"mcp": {"claude-design": {"server": {"type": "http", "url": self.URL}}}}, plugin={"cover": True})
+        self.slot()
+        res = self.run_once()
+        self.assertEqual(res["servers"]["claude-design"]["state"], "ok")
+        self.assertEqual(self.dev(), [])
+
+    def test_an_expired_slot_asks_claude_code(self):
+        self.slot(expires=NOW - 600)
+        res = self.run_once()
+        self.assertIn("claude-design", self.asked)
+        self.assertEqual(res["servers"]["claude-design"], {"state": "ok"})
+
+    def test_own_login_with_the_design_scope_counts(self):
+        self.slot(key="claudeAiOauth", scopes=["user:inference", "user:design:read"])
+        res = self.run_once()
+        self.assertEqual(res["servers"]["claude-design"], {"state": "ok"})
+
+    def test_own_login_without_the_design_scope_does_not(self):
+        self.slot(key="claudeAiOauth", scopes=["user:inference"])
+        res = self.run_once()
+        self.assertEqual(res["servers"]["claude-design"]["state"], "first")
+        self.assertIn("/design-login", res["servers"]["claude-design"]["fix"])
+
+    def test_no_slot_is_first_with_design_login(self):
+        res = self.run_once()
+        self.assertEqual(res["servers"]["claude-design"]["state"], "first")
+        (msg,) = self.dev()
+        self.assertIn("/design-login", msg["text"])
+
+    def test_only_design_addresses(self):
+        for url, ok in ((self.URL, True), ("https://api.anthropic.com/v1/design/", True),
+                        ("http://api.anthropic.com/v1/design/mcp", False), ("https://api.anthropic.com/v1/mcp", False),
+                        ("https://anthropic.com.evil.io/v1/design/mcp", False), ("https://evil.io/v1/design/mcp", False)):
+            self.assertEqual(main.design_server(url), ok, url)
+
+
 class Headers(Base):
     """A headers server: its helper is run with a limit, the server is asked with those headers; a rejected key is one
     alarm a day, a hang or no network is "later". Values go nowhere."""
