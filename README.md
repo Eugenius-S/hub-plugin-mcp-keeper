@@ -25,7 +25,7 @@ servers **the hub gives to its sessions** and says so once, before a session get
 ## One pass
 
 1. The stored access token (Claude Code credentials: the macOS keychain item or `.credentials.json`, read only, never
-   written) goes in an `initialize` request to the server's own address. 401/403 - the login is rejected. The token's
+   written except the Claude Design slot below) goes in an `initialize` request to the server's own address. 401/403 - the login is rejected. The token's
    end is read by the clock, not by the time the pass started (0.14.1): a pass on a slow network takes minutes, and an
    access that ran out meanwhile is not sent. A 401/403 to an access that has a refresh token and ends within 5 minutes
    is its end, not a loss: it goes the way of an expired one (step 2). The token
@@ -36,11 +36,22 @@ servers **the hub gives to its sessions** and says so once, before a session get
    signs in to it with its own login when that has the design scope, otherwise with the `designOauth` slot next to it,
    and refreshes it itself. The plugin reads the same (0.14.2), so a working Claude Design is no "never logged in"; a
    missing one is fixed with `/design-login` in Claude Code.
+   Since 0.15.0 the plugin keeps that slot alive itself (`design_heal`, on by default; `false` switches it off).
+   Claude Code refreshes it only when a session uses Claude Design, erases it when an exchange is refused, and the
+   refresh token works once: a `claude mcp get` killed in the middle of the exchange lost the login. So Claude Design is
+   never asked through `claude`. While a hub session carries it, a pass takes Claude Code's own
+   `~/.claude/.design_oauth_refresh.lock` (left alone while another process holds it), exchanges the refresh token the
+   way Claude Code does when the access has under 30 minutes left or the server refused it, writes the new pair first
+   into its own keychain item `hub-mcp-keeper-design` (other systems: a file only you can read in the plugin's folder)
+   and then into the slot, only while the slot still holds the old refresh token. A slot that is gone or older than that
+   copy is put back from it. At most 3 failed exchanges a day; a refused refresh token is never tried again, then
+   `/design-login` is the way. Each step is one log line `mcp-keeper: design: …`, never a value.
 2. The access has expired and a refresh token exists: Claude Code refreshes it itself, under its own lock. The plugin asks
    `claude mcp get <server>` - this one server, at most once an hour while the stored login does not change, never for
    a one-time login (`one_time`, always includes `canva`, a setting only adds to it: a run killed in the middle of the
    exchange loses it) and not while a `~/.claude/mcp-refresh-*.lock` of Claude Code is fresh (somebody is exchanging
-   right now). The plugin never exchanges a refresh token itself - only Claude Code does, under that lock. If you
+   right now). The plugin never exchanges an MCP refresh token itself (Claude Design's above is the one exception) -
+   only Claude Code does, under that lock. If you
    prefer that the plugin never runs `claude`, set `ask_claude` to `false`: such a server is "later".
    `claude mcp get` knows `~/.claude.json` and plugins, not the hub catalog (hub sessions run with
    `--strict-mcp-config`): "No MCP server named ..." or an answer for another address says nothing about the login.
@@ -178,6 +189,7 @@ output, command lines, free-form status rows) are removed or rewritten at start.
 | `warn_days` | 3 | a login without a refresh token - warn this many days before it expires |
 | `max_alarms` | 6 | messages to the owner a day, the whole plugin |
 | `ask_claude` | `true` | `false` - never run `claude mcp get`, an expired access is "later" |
+| `design_heal` | `true` | `false` - the plugin does not refresh the Claude Design login itself (0.15.0) |
 | `check_duplicates` | `false` | one line a day about a user server that hides a plugin's one |
 | `quiet_until` | - | epoch or `YYYY-MM-DDTHH:MM` (hub timezone): no alarms until then |
 | `cover` | `false` | `true` or `[machine names]`: every MCP server of the machine, see "Cover" |

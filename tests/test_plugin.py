@@ -669,13 +669,17 @@ class Unknown(Base):
 
 
 class Refresh(Base):
-    """The plugin never exchanges a refresh token itself and keeps away from a running exchange of Claude Code."""
+    """The plugin exchanges no MCP refresh token itself (only Claude Design's, see Design) and keeps away from a
+    running exchange of Claude Code."""
 
-    def test_no_token_exchange_in_the_code(self):
+    def test_no_token_exchange_in_the_code_but_the_design_one(self):
         with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as f:
             src = f.read()
-        for word in ("grant_type", "token_endpoint", "/oauth/token", "refresh_token="):
-            self.assertNotIn(word, src)
+        self.assertNotIn("token_endpoint", src)
+        self.assertNotIn("refresh_token=", src)
+        self.assertEqual(src.count("grant_type"), 1)
+        self.assertEqual(src.count("/oauth/token"), 1)
+        self.assertIn('DESIGN_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"', src)
 
     def test_refresh_token_value_is_never_sent(self):
         sent = []
@@ -930,10 +934,12 @@ class Design(Base):
         self.hub["sessions"]["worker"]["info"]["mcp"].append("claude-design")
         self.hub["sessions"]["sleepy"]["info"]["mcp_auth"] = ["claude-design"]
         self.probed = []
-        p = mock.patch.object(main, "probe", lambda ent: (self.probed.append(ent.get("serverUrl")),
-                                                          self.answer(ent.get("serverUrl")))[1])
-        p.start()
-        self.addCleanup(p.stop)
+        self.sent, self.posts = [], []   # bodies sent to the token endpoint; its answers (then a good one)
+        for p in (mock.patch.object(main, "probe", lambda ent: (self.probed.append(ent.get("serverUrl")),
+                                                                self.answer(ent.get("serverUrl")))[1]),
+                  mock.patch.object(main, "token_post", self.post)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def slot(self, key="designOauth", expires=NOW + 3600, **extra):
         recs = read(os.environ["MCP_KEEPER_CREDS"])
@@ -955,11 +961,98 @@ class Design(Base):
         self.assertEqual(res["servers"]["claude-design"]["state"], "ok")
         self.assertEqual(self.dev(), [])
 
-    def test_an_expired_slot_asks_claude_code(self):
+    def test_an_expired_slot_is_never_asked_of_claude_code(self):
+        # 03.12: a `claude mcp get claude-design` killed by the time limit in the middle of the rotating exchange
+        # erased the slot; Claude Design is refreshed by the keeper itself now, not through a killable Claude Code
         self.slot(expires=NOW - 600)
-        res = self.run_once()
-        self.assertIn("claude-design", self.asked)
+        self.posts.append((503, {}))
+        self.run_once()
+        self.assertNotIn("claude-design", self.asked)
+
+    def post(self, body):
+        self.sent.append(body)
+        return self.posts.pop(0) if self.posts else (200, {"access_token": "d-acc2", "refresh_token": "d-ref2",
+                                                           "expires_in": 3600, "scope": "user:design:read user:design:write"})
+
+    def stored(self):
+        return read(os.environ["MCP_KEEPER_CREDS"]).get("designOauth")
+
+    def backup(self):
+        path = os.environ["MCP_KEEPER_CREDS"] + ".design"
+        return read(path) if os.path.exists(path) else None
+
+    def test_an_access_near_its_end_is_refreshed_ahead_under_claude_codes_lock(self):
+        self.slot(expires=NOW + 600, clientId="cid")
+        locked = []
+        real = main.design_lock
+        with mock.patch.object(main, "design_lock", lambda now: (locked.append(1), real(now))[1]):
+            res = self.run_once()
+        self.assertEqual(locked, [1])
+        self.assertFalse(os.path.exists(os.path.join(TMP, "claude", main.DESIGN_LOCK)))   # given back
+        (body,) = self.sent
+        self.assertEqual((body["grant_type"], body["refresh_token"], body["client_id"], body["scope"]),
+                         ("refresh_token", "d-ref", "cid", "user:design:read user:design:write"))
+        new = self.stored()
+        self.assertEqual((new["accessToken"], new["refreshToken"], new["expiresAt"], new["clientId"]),
+                         ("d-acc2", "d-ref2", (NOW + 3600) * 1000, "cid"))
+        self.assertEqual(self.backup()["refreshToken"], "d-ref2")
+        self.assertIn("figma|abc", read(os.environ["MCP_KEEPER_CREDS"])["mcpOAuth"])   # the rest stays as it was
         self.assertEqual(res["servers"]["claude-design"], {"state": "ok"})
+
+    def test_a_live_access_is_not_exchanged_only_copied(self):
+        self.slot()
+        self.run_once()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.backup()["refreshToken"], "d-ref")
+
+    def test_a_fresh_lock_of_claude_code_is_left_alone(self):
+        self.slot(expires=NOW + 600)
+        lock = os.path.join(TMP, "claude", main.DESIGN_LOCK)
+        os.mkdir(lock)
+        self.addCleanup(lambda: os.path.isdir(lock) and os.rmdir(lock))
+        self.run_once()
+        self.assertEqual(self.sent, [])
+        self.assertTrue(os.path.isdir(lock))   # not ours: never removed
+        self.assertEqual(self.stored()["refreshToken"], "d-ref")
+
+    def test_an_erased_slot_is_restored_from_the_keepers_copy(self):
+        self.slot(expires=NOW + 600)
+        self.run_once()   # refreshed: the copy holds d-ref2
+        recs = read(os.environ["MCP_KEEPER_CREDS"])
+        del recs["designOauth"]
+        write(os.environ["MCP_KEEPER_CREDS"], recs)
+        self.run_once(NOW + 900)
+        self.assertEqual(len(self.sent), 1)   # a live copy goes back as it is, no exchange
+        self.assertEqual(self.stored()["refreshToken"], "d-ref2")
+
+    def test_a_refused_refresh_token_is_never_tried_again(self):
+        self.slot(expires=NOW - 600)
+        self.posts.append((400, {"error": "invalid_grant"}))
+        self.run_once()
+        self.run_once(NOW + 900)
+        self.run_once(NOW + 1800)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.stored()["refreshToken"], "d-ref")   # Claude Code erases it itself, not the keeper
+
+    def test_failed_exchanges_stop_at_the_limit_for_a_day(self):
+        self.slot(expires=NOW - 600)
+        self.posts.extend([(503, {})] * 10)
+        for i in range(6):
+            self.run_once(NOW + i * 900)
+        self.assertEqual(len(self.sent), main.DESIGN_FAILS)
+        self.run_once(NOW + main.DAY + 60)
+        self.assertEqual(len(self.sent), main.DESIGN_FAILS + 1)
+
+    def test_switched_off_does_nothing(self):
+        self.config({"mcp": {"claude-design": {"server": {"type": "http", "url": self.URL}}}},
+                    plugin={"design_heal": False})
+        self.slot(expires=NOW + 600)
+        self.run_once()
+        self.assertEqual((self.sent, self.backup()), ([], None))
+
+    def test_no_slot_no_copy_no_network(self):
+        self.run_once()
+        self.assertEqual(self.sent, [])
 
     def test_own_login_with_the_design_scope_counts(self):
         self.slot(key="claudeAiOauth", scopes=["user:inference", "user:design:read"])
@@ -2326,7 +2419,7 @@ class CoreDoesIt(Base):
 class Manifest(unittest.TestCase):
     def test_version_and_wording(self):
         m = read(os.path.join(ROOT, "hub-plugin.json"))
-        self.assertEqual(m["version"], "0.14.1")
+        self.assertEqual(m["version"], "0.15.0")
         self.assertEqual(m["hub"], "^1.31")   # the core's mcpwatch: reconnect, strip, sign-in
         text = json.dumps(m, ensure_ascii=False).lower()
         self.assertNotIn("live", text.replace("deliver", ""))

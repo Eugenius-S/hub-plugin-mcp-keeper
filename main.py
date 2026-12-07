@@ -8,13 +8,14 @@ carry now (session info) - not ~/.claude.json of a plain Claude Code. Of them th
 memory). A stdio server is never started, and `claude mcp list` is never run.
 
 Every `every_minutes` (15) one pass, per server:
-  1. the stored access (Claude Code credentials, read only, never written) goes in an `initialize` request to the
+  1. the stored access (Claude Code credentials, read only, never written but the Claude Design slot) goes in an `initialize` request to the
      server's own address: 401/403 - the login is rejected.
   2. the access has expired and there is a refresh token: Claude Code refreshes it itself, under its own lock - the
      plugin asks `claude mcp get <server>` (this server only, at most once an hour, never for a one-time login) with a
      time limit, the whole process tree is killed when it runs over, and the output is parsed in memory, never stored.
-The token goes only to https (http - only to localhost) and never through a redirect. The plugin never exchanges a
-refresh token itself, and keeps away from a refresh Claude Code is doing right now (its mcp-refresh-*.lock is fresh).
+The token goes only to https (http - only to localhost) and never through a redirect. The plugin never exchanges an MCP
+refresh token itself (Claude Design's is the one exception, below), and keeps away from a refresh Claude Code is doing
+right now (its mcp-refresh-*.lock is fresh).
 Claude Code knows ~/.claude.json and plugins, not the hub catalog: "no such server" is not a verdict - then the word of
 the hub's live sessions counts (needs-auth - lost, after the second pass; connected - live).
 Lost is only an explicit refusal (401/403, "needs authentication", an erased record, a token that cannot be refreshed).
@@ -31,7 +32,8 @@ what needs an answer or an action: a first login to ask the owner for; the first
 
 Out: the fact ext.<name>.checked, owner.notify (urgent - a quiet Telegram summary would swallow it), a short message
 to the sessions that are working with this server right now, and the status in the plugin's channel (for its view).
-The state files hold server names, states and times only - no command lines, arguments, headers or addresses.
+The state files hold server names, states and times only - no command lines, arguments, headers or addresses (of the
+Claude Design refresh token only a short hash, to know a refused one).
 Since 0.14.0 the core does the rest (Plugin API 1.31, core/mcpwatch): it reconnects a failed server in the sessions, lists
 the servers that wait for a sign-in in its strip and signs in from there. The plugin sends no reconnect of its own and starts
 no login; the view's "Reconnect" asks the core (mcp.reconnect_requested).
@@ -46,9 +48,17 @@ access, Claude Code keeps the login itself under mcp-refresh-*.lock.
 Claude Design (an http server on api.anthropic.com/v1/design/) has no mcpOAuth record: Claude Code signs in to it with the
 design scope of its own login (claudeAiOauth) or a separate designOauth slot of the same credentials, refreshed under
 .design_oauth_refresh.lock; the keeper reads that slot (0.14.2), and a lost one is fixed with /design-login.
+Since 0.15.0 it keeps that slot alive itself (design_heal, on by default): Claude Code refreshes it only when a session
+uses Claude Design and erases it on a refused exchange, and the refresh token rotates - a `claude mcp get` killed in the
+middle lost it (03.12). So it is never asked through claude; while a hub session carries Claude Design, a pass takes
+Claude Code's own lock and exchanges the refresh token as Claude Code does when the access has under 30 minutes left (or
+the server refused it), writes the new pair first into its own keychain item (hub-mcp-keeper-design; elsewhere a
+0600 file in its folder) and then into the slot, only while the slot still holds the old refresh token. A slot that is
+gone or older than that copy is put back from it. At most 3 failed exchanges a day; a refused refresh token
+(invalid_grant) is never tried again - then /design-login. A log line "mcp-keeper: design: ..." for each, no values.
 
 Settings - hub.json extensions[<plugin>]: every_minutes (15), warn_days (3), ignore ([names]), one_time ([names]),
-max_alarms (6 a day), ask_claude (true), net_check_minutes (5), stale_days (2), check_duplicates (false), cover (false), owner_after_passes (2), read_only ([names]), quiet_until (epoch or "YYYY-MM-DDTHH:MM" in the hub
+max_alarms (6 a day), ask_claude (true), design_heal (true), net_check_minutes (5), stale_days (2), check_duplicates (false), cover (false), owner_after_passes (2), read_only ([names]), quiet_until (epoch or "YYYY-MM-DDTHH:MM" in the hub
 timezone); hub.json mcp_auth_ignore is honoured too.
 """
 import datetime, glob, hashlib, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
@@ -95,6 +105,13 @@ NET_HOSTS = (("api.anthropic.com", 443), ("github.com", 443))
 KEYCHAIN = "Claude Code-credentials"
 DESIGN_PATH = "/v1/design/"   # Claude Design: Claude Code's own login with the design scope, not an mcpOAuth record
 DESIGN_SCOPE = "user:design:read"
+DESIGN_LOCK = ".design_oauth_refresh.lock"   # Claude Code's lock (proper-lockfile: a mkdir'd folder, stale after 60 s)
+DESIGN_LOCK_STALE = 60
+DESIGN_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"   # where Claude Code exchanges the design refresh token
+DESIGN_CLIENT_ID = "59637612-477b-4836-a601-b0589eda7704"   # Claude Code's design client, when the slot names none
+DESIGN_BACKUP = "hub-mcp-keeper-design"   # the keeper's own keychain item: its copy of the slot, written before the slot
+DESIGN_AHEAD = 1800       # the design access is refreshed when it has less than this left (Claude Code waits to 5 min)
+DESIGN_FAILS = 3          # failed design exchanges a day, then none until the day is over
 UA = "hub-mcp-keeper (mcp-remote compatible)"   # Cloudflare answers 403 "1010" to Python-urllib
 HELPER_TIMEOUT = 30       # a headersHelper run over this is killed: "later"
 STATES = ("ok", "lost", "later", "first", "skip")
@@ -320,6 +337,7 @@ def settings():
             "quiet_until": parse_quiet(own.get("quiet_until"), cfg.get("timezone")),
             "max_alarms": max(1, int(own.get("max_alarms") or MAX_ALARMS)),
             "ask_claude": own.get("ask_claude", True) is not False,
+            "design_heal": own.get("design_heal", True) is not False,
             "check_duplicates": own.get("check_duplicates", False) is True,
             "cover": cover_on(own.get("cover")),
             "owner_after": max(0, int(own.get("owner_after_passes", OWNER_AFTER))),
@@ -522,24 +540,72 @@ def credentials():
     """The Claude Code credentials blob as a dict, read only: the macOS keychain item of this user (with a custom
     CLAUDE_CONFIG_DIR - the item named with the folder hash, as Claude Code does), otherwise .credentials.json of the
     Claude folder. Not readable - {}."""
+    return creds_place()[2] or {}
+
+
+def keychain_user():
+    return os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+
+
+def creds_place():
+    """(kind, where, blob): ("keychain", service, ...) or ("file", path, ...) - where Claude Code keeps its credentials
+    on this machine - and what is there; blob None - not readable (never written over then)."""
     path = os.environ.get("MCP_KEEPER_CREDS")   # tests and unusual setups
     if not path and sys.platform == "darwin" and shutil.which("security"):
         home = os.environ.get("CLAUDE_CONFIG_DIR")
         service = KEYCHAIN + ("-" + hashlib.sha256(home.encode()).hexdigest()[:8] if home else "")
-        user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
-        try:
-            r = subprocess.run(["security", "find-generic-password", "-s", service, "-a", user, "-w"],
+        r = keychain_read(service)
+        if r is not None:   # None - no such item: then the file
+            return ("keychain", service, r or None)
+    path = path or os.path.join(claude_dir(), ".credentials.json")
+    data = read_json(path)
+    return ("file", path, data if isinstance(data, dict) else ({} if not os.path.exists(path) else None))
+
+
+def keychain_read(service):
+    """The JSON of a keychain item of this user: a dict, None - no such item (44), False - not readable."""
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", service, "-a", keychain_user(), "-w"],
+                           capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.returncode == 44:
+        return None
+    if r.returncode != 0:
+        return False
+    try:
+        data = json.loads(r.stdout.decode("utf-8").strip())
+    except ValueError:
+        return False
+    return data if isinstance(data, dict) else False
+
+
+def keychain_write(service, data):
+    """Writes a dict as Claude Code does: the hex of its JSON (non-ASCII as \\uXXXX), through `security -i` on stdin
+    when short, else as an argument (Claude Code's own way for a long item). True - written."""
+    hexed = json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode().hex()
+    user = keychain_user()
+    try:
+        if len(hexed) <= 4000:
+            r = subprocess.run(["security", "-i"], capture_output=True, timeout=30,
+                               input=f'add-generic-password -U -a "{user}" -s "{service}" -X "{hexed}"\n'.encode())
+        else:
+            r = subprocess.run(["security", "add-generic-password", "-U", "-a", user, "-s", service, "-X", hexed],
                                capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.TimeoutExpired):
-            return {}
-        if r.returncode == 0:
-            try:
-                return json.loads(r.stdout.decode("utf-8").strip()) or {}
-            except ValueError:
-                return {}
-        if r.returncode != 44:   # 44 - no such item: then the file
-            return {}
-    return read_json(path or os.path.join(claude_dir(), ".credentials.json")) or {}
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and not r.stderr.strip()
+
+
+def file_write(path, data):
+    """A secret file: only the owner reads it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+    return True
 
 
 def oauth_entries(blob):
@@ -575,6 +641,201 @@ def design_entry(blob, url):
             continue
         return {**ent, "serverUrl": url}
     return {}
+
+
+# ───── Claude Design: the one login the keeper refreshes itself ─────
+# Claude Code refreshes the designOauth slot only when a session uses Claude Design, 5 minutes before its end, and
+# on a refused exchange (invalid_grant) it erases the slot: the next session signs in with the hub's token, which has no
+# design scope - "rejected your claude.ai login (HTTP 401)". The refresh token rotates, so an exchange killed between
+# the answer and the save loses the login. The keeper does the same exchange, under the same lock, ahead of the end, in
+# a process nobody kills, and writes its copy of the new pair before the slot.
+
+def design_say(text):
+    print(time.strftime("%H:%M:%S"), "mcp-keeper: design:", text, flush=True)
+
+
+def design_mark(slot):
+    """A refresh token is known by this, never kept."""
+    return hashlib.sha256(str((slot or {}).get("refreshToken") or "").encode()).hexdigest()[:16]
+
+
+def backup_read():
+    path = os.environ.get("MCP_KEEPER_CREDS")
+    if not path and sys.platform == "darwin" and shutil.which("security"):
+        r = keychain_read(DESIGN_BACKUP)
+        return r if isinstance(r, dict) else None
+    data = read_json((path + ".design") if path else os.path.join(HOME, "design-slot.json"))
+    return data if isinstance(data, dict) else None
+
+
+def backup_write(slot):
+    path = os.environ.get("MCP_KEEPER_CREDS")
+    if not path and sys.platform == "darwin" and shutil.which("security"):
+        return keychain_write(DESIGN_BACKUP, slot)
+    try:
+        return file_write((path + ".design") if path else os.path.join(HOME, "design-slot.json"), slot)
+    except OSError:
+        return False
+
+
+def slot_write(slot, was):
+    """Puts the slot into Claude Code's credentials, read anew right before: only while the slot still holds the
+    refresh token `was` (None - no slot), as Claude Code's own save does. True - written."""
+    kind, where, blob = creds_place()
+    if not isinstance(blob, dict) or blob.get("keychainOverflow"):   # not readable, or split in parts: never written
+        return False
+    cur = blob.get("designOauth") if isinstance(blob.get("designOauth"), dict) else {}
+    if cur.get("refreshToken") != (was or {}).get("refreshToken"):
+        return False
+    blob = {**blob, "designOauth": slot}
+    if kind == "keychain":
+        return keychain_write(where, blob)
+    try:
+        return file_write(where, blob)
+    except OSError:
+        return False
+
+
+def token_post(body):
+    """(HTTP status, answer dict) of the token endpoint; (None, {}) - no answer. The answer stays in memory.
+    curl first: it goes through an https:// proxy that breaks urllib; the body goes in its config on stdin, never in
+    the command line."""
+    curl = shutil.which("curl")
+    if curl:
+        lines = [f"header = {curl_quote(h)}" for h in ("Content-Type: application/json", "Accept: application/json",
+                                                         "User-Agent: " + UA)]
+        lines += [f"data = {curl_quote(json.dumps(body))}", f"url = {curl_quote(DESIGN_TOKEN_URL)}", "silent",
+                  "max-redirs = 0", 'write-out = "\\n%{http_code}"', "max-time = 30"]
+        try:
+            r = subprocess.run([curl, "-K", "-"], input="\n".join(lines) + "\n", capture_output=True, text=True,
+                               timeout=45)
+            text, _, code = (r.stdout or "").rpartition("\n")
+            if code.strip().isdigit() and int(code) > 0:
+                try:
+                    ans = json.loads(text or "{}")
+                except ValueError:
+                    ans = {}
+                return int(code), ans if isinstance(ans, dict) else {}
+        except (OSError, subprocess.SubprocessError):
+            pass
+    req = urllib.request.Request(DESIGN_TOKEN_URL, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+    except (OSError, ValueError):
+        return None, {}
+
+
+def design_lock(now):
+    """Takes Claude Code's own design refresh lock (a folder): True - ours now. A folder older than DESIGN_LOCK_STALE
+    is a dead holder's, as proper-lockfile takes it."""
+    path = os.path.join(claude_dir(), DESIGN_LOCK)
+    for _ in range(2):
+        try:
+            os.mkdir(path)
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) < DESIGN_LOCK_STALE:
+                    return False
+                os.rmdir(path)
+            except OSError:
+                return False
+        except OSError:
+            return False
+    return False
+
+
+def design_unlock():
+    try:
+        os.rmdir(os.path.join(claude_dir(), DESIGN_LOCK))
+    except OSError:
+        pass
+
+
+def design_exchange(slot, now):
+    """('ok', new slot) | ('dead', None) - the refresh token is refused (invalid_grant) | ('later', None)."""
+    scopes = [s for s in slot.get("scopes") or [] if isinstance(s, str)]
+    body = {"grant_type": "refresh_token", "refresh_token": slot["refreshToken"], "scope": " ".join(scopes),
+            "client_id": slot.get("clientId") or DESIGN_CLIENT_ID}
+    code, ans = token_post(body)
+    if code in (400, 401) and str((ans or {}).get("error") or "") == "invalid_grant":
+        return "dead", None
+    if code != 200 or not isinstance(ans, dict) or not ans.get("access_token") or not ans.get("expires_in"):
+        return "later", None
+    said = [s for s in str(ans.get("scope") or "").split() if s.startswith("user:design:")]
+    new = {**slot, "accessToken": ans["access_token"], "refreshToken": ans.get("refresh_token") or slot["refreshToken"],
+           "expiresAt": int((wall(now) + float(ans["expires_in"])) * 1000), "scopes": said or scopes}
+    return "ok", new
+
+
+def design_keep(conf, now, st):
+    """One step a pass: the slot and the keeper's copy of it are made the same (the newer wins), an access that ends
+    within DESIGN_AHEAD (or was refused) is refreshed. At most DESIGN_FAILS failed exchanges a day; a refused refresh
+    token is never tried again - then only /design-login helps, the loss is told the usual way. Returns what was done."""
+    if not conf.get("design_heal"):
+        return None
+    mem = st.setdefault("design", {})
+    blob = credentials()
+    raw = slot = blob.get("designOauth") if isinstance(blob.get("designOauth"), dict) else None
+    copy = backup_read()
+    if slot and (not (slot.get("refreshToken") and slot.get("scopes")) or design_mark(slot) == mem.get("dead")):
+        slot = None   # Claude Code erases such a slot itself: nothing to keep
+    if copy and design_mark(copy) == mem.get("dead"):
+        copy = None
+    if not slot and not (copy and copy.get("refreshToken")):
+        return None
+    if slot and (not copy or (slot.get("expiresAt") or 0) >= (copy.get("expiresAt") or 0)):
+        if not copy or design_mark(copy) != design_mark(slot) or copy.get("expiresAt") != slot.get("expiresAt"):
+            backup_write(slot)
+        use, from_copy = slot, False
+    else:
+        use, from_copy = copy, True   # no slot, or our copy is newer (our save of the slot failed)
+    left = (use.get("expiresAt") or 0) / 1000 - wall(now)
+    force = bool(mem.pop("refused", False))   # the server refused a live access last pass
+    if left > DESIGN_AHEAD and not force and not from_copy:
+        return None
+    fails = [t for t in mem.get("fails") or [] if now - t < DAY]
+    mem["fails"] = fails
+    if not design_lock(now):
+        return "busy"   # Claude Code is refreshing right now
+    try:
+        fresh = credentials().get("designOauth")
+        fresh = fresh if isinstance(fresh, dict) else None
+        if from_copy and design_mark(fresh) != design_mark(raw):
+            return "raced"   # the slot changed meanwhile (a new /design-login): the next pass sees it
+        if not from_copy and design_mark(fresh) != design_mark(use):
+            return "raced"   # somebody refreshed meanwhile: the next pass sees the new pair
+        if left > DESIGN_AHEAD and not force:   # our copy is newer and live: put it back, no exchange
+            if slot_write(use, fresh):
+                design_say("the slot is restored from the keeper's copy")
+                return "restored"
+            return "failed"
+        if len(fails) >= DESIGN_FAILS:
+            return "limit"
+        said, new = design_exchange(use, now)
+        if said == "dead":
+            mem["dead"] = design_mark(use)
+            design_say("the refresh token is refused (invalid_grant): /design-login in Claude Code is needed")
+            return "dead"
+        if said != "ok":
+            fails.append(now)
+            design_say(f"refresh failed, try {len(fails)} of {DESIGN_FAILS} today")
+            return "failed"
+        backup_write(new)   # first: if the slot is not written, the next pass restores it from here
+        written = slot_write(new, fresh)
+        design_say(("restored" if from_copy else "refreshed ahead") + (", the slot is written" if written
+                   else ", the slot is not written yet: the next pass puts it from the keeper's copy"))
+        return "refreshed" if written else "copied"
+    finally:
+        design_unlock()
 
 
 def plugin_servers():
@@ -1094,7 +1355,9 @@ def ask(name, ent, now, st, conf, url=None):
     Not for a one-time login (a run killed in the middle of the exchange loses it), not when switched off. One run
     asks again a minute later if it says "needs authentication"; the answer is kept for an hour while the stored login
     does not change, so a confirming pass runs nothing. Nothing of the output is kept but the verdict."""
-    if not conf["ask_claude"] or short(name) in conf["one_time"]:
+    if not conf["ask_claude"] or short(name) in conf["one_time"] or design_server(url):
+        # Claude Design: its refresh token rotates too, and a `claude mcp get` killed in the middle of the exchange
+        # erased the slot (03.12, after a night's sleep) - the keeper refreshes it itself, see design_keep
         return "later"
     rec = (st.setdefault("asked", {})).get(name)
     exp = ent.get("expiresAt") or 0
@@ -2082,6 +2345,9 @@ def one_pass(now=None):
     hub = hub_session(hub_st)
     now = now or time.time()
     st["at"] = now
+    design = {n for n, u in served(hub_st, conf["cover"]).items() if design_server(u)}
+    if design and CALM.settled():   # before the check: it reads the refreshed slot
+        design_keep(conf, now, st)
     res = calm_pass(conf, now, st, hub, hub_st)
     if res["later_all"]:
         save_state(st)
@@ -2089,6 +2355,8 @@ def one_pass(now=None):
         return res
     settle(res, conf, now, st, hub, hub_st)
     servers = res["servers"]
+    if any(servers.get(n, {}).get("rejected") for n in design):   # a live design access refused: refreshed next pass
+        st.setdefault("design", {})["refused"] = True
     ok_at = st.setdefault("ok_at", {})
     for n, s in servers.items():
         if s["state"] == "ok":
