@@ -2272,9 +2272,8 @@ class CoreWaits(Base):
         self.assertEqual([t for t, d in self.facts if d.get("server") == "figma"], ["mcp.reconnect_requested"])
 
 
-class ProxyFlag(Base):
-    """0.13.0: an mcp-remote server that does not start - the cause is named (no --enable-proxy on a machine with a
-    proxy, no stored login), the Hub Developer gets it exactly; a login that appeared is reconnected by the core."""
+class RemoteBase(Base):
+    """An mcp-remote server in the hub config (a session lists it as failed)."""
 
     URL = "https://mcp.remote.example/mcp"
 
@@ -2292,6 +2291,11 @@ class ProxyFlag(Base):
 
     def set_args(self):
         self.config({"mcp": {"remote": {"server": {"command": "npx", "args": self.args}}}})
+
+
+class ProxyFlag(RemoteBase):
+    """0.13.0: an mcp-remote server that does not start - the cause is named (no --enable-proxy on a machine with a
+    proxy, no stored login), the Hub Developer gets it exactly; a login that appeared is reconnected by the core."""
 
     def tokens(self):
         write(os.path.join(TMP, "mcp-auth", "mcp-remote-v1", hashlib.md5(self.URL.encode()).hexdigest() + "_tokens.json"),
@@ -2344,6 +2348,39 @@ class ProxyFlag(Base):
         self.tokens()
         self.assertEqual(self.run_once()["servers"]["remote"], {"state": "ok"})
         self.assertEqual(self.dev(), [])
+
+
+class HeaderKey(RemoteBase):
+    """0.15.1: mcp-remote with the key in --header needs no login: not first, not lost, nobody is woken."""
+
+    def set_args(self):
+        self.config({"mcp": {"remote": {"server": {"command": "npx", "args": self.args}}}}, plugin={"cover": True})
+
+    def test_a_key_in_header_needs_no_login(self):
+        self.args = ["-y", "mcp-remote", self.URL, "--header", "Authorization: Bearer ${X}", "--enable-proxy"]
+        self.hub["sessions"]["worker"]["info"]["mcp_failed"] = []
+        self.set_args()
+        res = self.run_once()
+        row = res["servers"]["remote"]
+        self.assertEqual((row["state"], row.get("by")), ("skip", "headers"))
+        self.assertEqual(row["why"], "key in --header: no login needed")
+        self.assertEqual((self.notes(), self.dev()), ([], []))
+
+    def test_the_header_word_is_case_blind_and_may_be_one_arg(self):
+        self.args = ["-y", "mcp-remote", self.URL, "--header=authorization:Bearer ${X}"]
+        self.set_args()
+        self.assertEqual(self.run_once()["servers"]["remote"]["state"], "skip")
+
+    def test_a_header_that_is_no_key_still_waits_for_a_login(self):
+        self.args = ["-y", "mcp-remote", self.URL, "--header", "X-Other: 1", "--enable-proxy"]
+        self.set_args()
+        self.assertEqual(self.run_once()["servers"]["remote"]["state"], "first")
+
+    def test_mcp_remote_without_header_is_still_first(self):
+        self.args = ["-y", "mcp-remote", self.URL, "--enable-proxy"]
+        self.set_args()
+        self.assertEqual(self.run_once()["servers"]["remote"]["state"], "first")
+
 
 
 class CoreDoesIt(Base):
@@ -2419,7 +2456,7 @@ class CoreDoesIt(Base):
 class Manifest(unittest.TestCase):
     def test_version_and_wording(self):
         m = read(os.path.join(ROOT, "hub-plugin.json"))
-        self.assertEqual(m["version"], "0.15.0")
+        self.assertEqual(m["version"], "0.15.1")
         self.assertEqual(m["hub"], "^1.31")   # the core's mcpwatch: reconnect, strip, sign-in
         text = json.dumps(m, ensure_ascii=False).lower()
         self.assertNotIn("live", text.replace("deliver", ""))

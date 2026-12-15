@@ -174,6 +174,7 @@ STR = {
         "fix_design": "/design-login in Claude Code",
         "first_line_fix": "\u2022 {name}: {fix}",
         "why_local": "a server on this machine: no login",
+        "why_header_key": "key in --header: no login needed",
         "why_program": "a program with its own login: not started, not checked",
         "why_ms365": "a program with its own login: auth-keeper checks it (--verify-login)",
         "why_read_only": "the access lives 15 minutes; the hub's conduit module refreshes it when it is used - only looked at",
@@ -247,6 +248,7 @@ STR = {
         "fix_design": "/design-login в Claude Code",
         "first_line_fix": "\u2022 {name}: {fix}",
         "why_local": "сервер на этой машине: входа нет",
+        "why_header_key": "ключ в --header: вход не нужен",
         "why_program": "программа со своим входом: не запускается, не проверяется",
         "why_ms365": "программа со своим входом: её проверяет auth-keeper (--verify-login)",
         "why_read_only": "доступ живёт 15 минут, его освежает модуль conduit хаба при использовании, мы только смотрим",
@@ -1130,6 +1132,19 @@ def remote_url(server):
     return next((a for a in args if re.match(r"https?://", a)), None)
 
 
+def header_key(server):
+    """An mcp-remote server with `--header "Authorization: ..."` (or --header=...): the key rides in the header, there is
+    no OAuth login to make and none stored."""
+    if remote_url(server) is None:
+        return False
+    args = [a for a in (server.get("args") or []) if isinstance(a, str)]
+    for i, a in enumerate(args):
+        val = a[len("--header="):] if a.startswith("--header=") else args[i + 1] if a == "--header" and i + 1 < len(args) else None
+        if val is not None and re.match(r"\s*authorization\s*:", val, re.I):
+            return True
+    return False
+
+
 def remote_tokens(url):
     """The stored login of mcp-remote for this address: the newest <md5(url)>_tokens.json of
     <MCP_REMOTE_CONFIG_DIR or ~/.mcp-auth>/mcp-remote-*/, read only (mcp-remote and auth-keeper refresh it)."""
@@ -1533,6 +1548,9 @@ def programs(conf, now, out, logged, had, hub, catalog, only=None, hub_st=None):
     at its start, auth-keeper ahead); the Microsoft 365 program is auth-keeper's; any other program is skipped."""
     for name, srv in sorted(cover_servers().items()):
         if name in out or ignored(name, conf["ignore"]) or not isinstance(srv, dict) or not srv.get("command") or                 (only is not None and name not in only):
+            continue
+        if header_key(srv):
+            out[name] = {"state": "skip", "why": tr("why_header_key"), "by": "headers"}
             continue
         url = remote_url(srv)
         holder = "auth-keeper" if conf["auth_keeper"] else "mcp-remote"

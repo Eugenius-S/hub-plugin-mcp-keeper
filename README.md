@@ -92,6 +92,7 @@ the watch from what the hub gives its sessions to every MCP server of this machi
 | headers / headersHelper | the helper, then `initialize` with its headers | `headers` |
 | read-only logins (`conduit`, `read_only` adds) | live access - `initialize`; expired with a refresh token - normal between uses, never asked of `claude` | `conduit` |
 | stdio with `mcp-remote <url>` | its stored login in `~/.mcp-auth` (read only, never exchanged), live access - `initialize` | `auth-keeper` when that plugin is on, else `mcp-remote` |
+| stdio with `mcp-remote <url> --header "Authorization: ..."` (0.15.1) | none: the key rides in the header, no login exists or is needed (a grey "key in --header" row, never "never logged in") | `headers` |
 | Microsoft 365 program | skipped: auth-keeper runs its `--verify-login` | `auth-keeper` |
 | any other stdio program | skipped, never started; the reason is in `status.json` | `program` |
 | a server on this machine (localhost) | skipped | `local` |
