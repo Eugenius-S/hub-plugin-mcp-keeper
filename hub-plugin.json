@@ -1,9 +1,11 @@
 {
   "name": "mcp-keeper",
-  "icon": "icon.png",
+  "icon": "app-icon.svg",
+  "iconColor": 8,
+  "iconSource": "icons8:forma-regular-filled/FUX5zhP9j2Wk",
   "description": "Finds a lost login to a service connected to your agents before the work stops, and warns you once. Checks every 15 minutes. The tab lists each service: connected or lost, and when it was last connected. Buttons: Another login, Reconnect, Add MCP, Delete (a trash icon, asks first).",
   "why": "You hear about a lost login from the plugin, not from stalled work: within 15 minutes, once, with a hint how to log in",
-  "version": "0.15.1",
+  "version": "0.15.2",
   "i18n": {
     "ru": {
       "description": "Находит слетевший вход в сервис раньше, чем встанет работа, и один раз предупреждает вас. Проверяет раз в 15 минут. Вкладка показывает каждый сервис: подключён или отвалился, когда был подключён. Кнопки: «Другой логин», «Переподключить», «Добавить MCP», «Удалить» (корзина, сначала спросит).",
