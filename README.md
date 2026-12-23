@@ -82,6 +82,10 @@ network without sleep (the idle loop looks at the clock every 30 s, at the netwo
 - Without a stored login only a 401 means "asks for a login". A 403 refuses where the request came from (a public server
   behind a bad network exit): "check later". A server that used to answer without a login is "never logged in" only when
   the next pass gets 401 too (sessions waiting for its login: at once, unless the answer is 403) (0.15.5).
+- On a machine with a proxy (the process's variables or `env` of Claude Code's `settings.json`) a 403 is no verdict yet:
+  the check may have gone past the proxy the sessions use. The same `initialize` is repeated through it (curl, the
+  address only in its config on stdin) and that answer counts; no answer - "check later". `NO_PROXY` is respected
+  (0.15.6).
 
 ## Cover: every login of the machine (off by default)
 

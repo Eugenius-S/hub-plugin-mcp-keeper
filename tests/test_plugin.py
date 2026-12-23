@@ -18,6 +18,7 @@ REAL_GET, REAL_PROCESSES, REAL_SLEEP = getattr(main, "mcp_get", None), main.proc
 REAL_PROBE = main.probe
 REAL_CURL = main.curl_status
 REAL_PROBE_OPEN = main.probe_open
+REAL_KEYED = main.probe_keyed
 
 NOW = 2_000_000_000.0
 
@@ -1941,6 +1942,122 @@ class Curl(Base):
                 self.assertEqual(main.probe_with("https://x.example/mcp", {"Authorization": "Bearer t"}), want)
 
 
+class ProxyRetry(Base):
+    """A 403 of a request that may have gone past the machine's proxy is no verdict (0.15.6): the same initialize goes
+    through that proxy (curl, the address only in its config on stdin) and its answer counts."""
+
+    URL = "https://pub.example/mcp"
+    PROXY = "https://someone:pr0xy-pass@proxy.example:8443"
+    AUTH = {"Authorization": "Bearer t"}
+
+    def setUp(self):
+        super().setUp()
+        self.direct, self.via = 403, 200   # HTTP codes; None - no answer
+        self.runs = []                     # (argv, stdin) of every curl
+        self.opened = 0
+        test = self
+
+        class Opener:
+            def open(self, req, **kw):
+                test.opened += 1
+                if test.direct == 200:
+                    return contextlib.nullcontext(mock.Mock(status=200))
+                raise main.urllib.error.HTTPError(req.full_url, test.direct, "no", {}, None)
+        real_run = subprocess.run
+
+        def run(cmd, **kw):
+            if cmd[0] != "/bin/curl":
+                return real_run(cmd, **kw)
+            self.runs.append((cmd, kw["input"]))
+            if self.via is None:
+                raise subprocess.TimeoutExpired(cmd, 45)
+            return subprocess.CompletedProcess(cmd, 0, str(self.via), "")
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        for p in (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(main.urllib.request, "build_opener", lambda *a: Opener()),
+                  mock.patch.object(main.shutil, "which", lambda n: "/bin/curl"),
+                  mock.patch.object(main.subprocess, "run", run),
+                  mock.patch.object(main, "curl_status", REAL_CURL)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.settings(HTTPS_PROXY=self.PROXY)
+        self.addCleanup(self.settings)
+
+    def settings(self, **env):
+        write(os.path.join(TMP, "claude", "settings.json"), {"env": env})
+
+    def ask(self):
+        return main.probe_with(self.URL, self.AUTH)
+
+    def test_the_proxy_takes_what_the_direct_way_refused(self):
+        self.assertEqual(self.ask(), (True, 200))
+        self.assertEqual(len(self.runs), 1)
+        cmd, stdin = self.runs[0]
+        self.assertIn('proxy = "%s"' % self.PROXY, stdin)
+        self.assertIn('header = "Authorization: Bearer t"', stdin)
+        self.assertNotIn("pr0xy-pass", " ".join(cmd))
+
+    def test_the_proxy_answer_is_the_verdict(self):
+        for self.via, want in ((403, (False, 403)), (401, (False, 401)), (502, (None, 403)), (302, (None, 403))):
+            self.assertEqual(self.ask(), want)
+
+    def test_a_silent_proxy_is_no_verdict(self):
+        self.via = None
+        self.assertEqual(self.ask(), (None, 403))
+        self.assertEqual(REAL_PROBE_OPEN(self.URL), main.DENIED)   # still a refusal of the address, no "asks for a login"
+
+    def test_without_a_proxy_a_403_is_a_refusal(self):
+        self.settings()
+        self.assertEqual(self.ask(), (False, 403))
+        self.assertEqual(self.runs, [])
+
+    def test_the_proxy_of_the_process(self):
+        self.settings()
+        os.environ["HTTPS_PROXY"] = self.PROXY
+        self.assertEqual(self.ask(), (True, 200))
+
+    def test_no_proxy_of_the_server_address_is_respected(self):
+        for name in ("NO_PROXY", "no_proxy"):
+            os.environ[name] = "localhost,.example"
+            self.assertEqual(self.ask(), (False, 403))
+            del os.environ[name]
+        self.settings(HTTPS_PROXY=self.PROXY, NO_PROXY="pub.example")
+        self.assertEqual(self.ask(), (False, 403))
+        self.assertEqual(self.runs, [])
+
+    def test_the_machine_itself_is_never_asked_through_a_proxy(self):
+        self.assertEqual(main.probe_with("http://127.0.0.1:9/mcp", self.AUTH), (False, 403))
+        self.assertEqual(self.runs, [])
+
+    def test_no_extra_request_without_a_403(self):
+        for self.direct, want in ((200, (True, 200)), (401, (False, 401))):
+            self.opened = 0
+            self.assertEqual(self.ask(), want)
+            self.assertEqual((self.opened, self.runs), (1, []))
+
+    def keyed_pass(self):
+        url = URLS["figma"]
+        self.config({"mcp": {"figma": {"server": {"type": "http", "url": url, "headers": self.AUTH}}}})
+        out = io.StringIO()
+        with mock.patch.object(main, "probe_keyed", REAL_KEYED), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(out):
+            res = self.run_once()
+        seen = out.getvalue() + json.dumps([res, self.facts])
+        for root, _, files in os.walk(os.environ["HUB_STATE_DIR"]):
+            seen += "".join(read(os.path.join(root, f), raw=True) for f in files)
+        self.assertNotIn("pr0xy-pass", seen)
+        self.assertNotIn("proxy.example", seen)
+        return res["servers"]["figma"]
+
+    def test_a_headers_server_behind_the_proxy_is_alive_and_silent(self):
+        self.assertEqual(self.keyed_pass()["state"], "ok")
+        self.assertEqual(self.notes(), [])
+
+    def test_a_headers_server_refused_by_both_ways_is_lost(self):
+        self.via = 403
+        self.assertEqual(self.keyed_pass()["state"], "lost")
+
+
 class ViewReconnect(Base):
     """The view's "Reconnect" button: the owner's post "reconnect <server>" in the plugin channel asks the core
     (mcp.reconnect_requested, 0.14.0), then the server is checked again. The "Reconnect automatically" box is gone: the
@@ -2538,7 +2655,7 @@ class CoreDoesIt(Base):
 class Manifest(unittest.TestCase):
     def test_version_and_wording(self):
         m = read(os.path.join(ROOT, "hub-plugin.json"))
-        self.assertEqual(m["version"], "0.15.5")
+        self.assertEqual(m["version"], "0.15.6")
         self.assertEqual(m["hub"], "^1.31")   # the core's mcpwatch: reconnect, strip, sign-in
         text = json.dumps(m, ensure_ascii=False).lower()
         self.assertNotIn("live", text.replace("deliver", ""))

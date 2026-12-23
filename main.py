@@ -945,24 +945,33 @@ def probe_with(url, auth):
                                   "clientInfo": {"name": "hub-mcp-keeper", "version": "1"}}}).encode()
     head = {**auth, "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
             "User-Agent": UA}
+    code = status_of(url, head, body)
+    if code == 403:   # it may have gone past the machine's proxy, the way the sessions go: not a verdict yet
+        proxy = proxy_for(url)
+        if proxy:
+            code = curl_status(url, head, body, proxy)
+            if code is None or 300 <= code < 400 or code >= 500:   # the proxy way judged nothing
+                return None, 403   # still "refused here" for probe_open, never "asks for a login"
+    if code is None:
+        return None, None
+    if 300 <= code < 400:   # moved: nobody judged the login
+        return None, code
+    return (False if code in (401, 403) else True if code < 500 else None), code
+
+
+def status_of(url, head, body):
+    """The HTTP code of this initialize: urllib with the process's proxy, then without one, then curl; or None."""
     # a proxy with an https:// scheme breaks urllib - the second try goes direct
     for opener in (urllib.request.build_opener(NoRedirect), urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))):
         try:
             with opener.open(urllib.request.Request(url, data=body, headers=head), timeout=30) as r:
-                return (True if r.status < 300 else None), r.status
+                return r.status
         except urllib.error.HTTPError as e:
             e.close()
-            if 300 <= e.code < 400:   # moved: nobody judged the login
-                return None, e.code
-            return (False if e.code in (401, 403) else True if e.code < 500 else None), e.code
+            return e.code
         except Exception:   # noqa: BLE001 - network: once more without the proxy, then curl, then "cannot tell"
             continue
-    code = curl_status(url, head, body)   # Python on Windows may not trust a certificate curl trusts (the system store)
-    if code is None:
-        return None, None
-    if 300 <= code < 400:
-        return None, code
-    return (False if code in (401, 403) else True if code < 500 else None), code
+    return curl_status(url, head, body)   # Python on Windows may not trust a certificate curl trusts (the system store)
 
 
 def curl_quote(value):
@@ -970,15 +979,18 @@ def curl_quote(value):
     return '"' + str(value).replace(b, b + b).replace('"', b + '"').replace("\r", "").replace("\n", "") + '"'
 
 
-def curl_status(url, head, body):
-    """The HTTP code of the same initialize through curl, or None. The headers and the body go in the config on stdin
-    (never in the command line: other processes see it); no redirects, the answer goes nowhere."""
+def curl_status(url, head, body, proxy=None):
+    """The HTTP code of the same initialize through curl (`proxy`: through this one), or None. The headers, the body and
+    the proxy address go in the config on stdin (never in the command line: other processes see it); no redirects, the
+    answer goes nowhere."""
     curl = shutil.which("curl")
     if not curl:
         return None
     lines = [f"header = {curl_quote(k + ': ' + v)}" for k, v in head.items()]
     lines += [f"data = {curl_quote(body.decode())}", f"url = {curl_quote(url)}", "silent", "max-redirs = 0",
               f"output = {curl_quote(os.devnull)}", 'write-out = "%{http_code}"', "max-time = 30"]
+    if proxy:
+        lines.append(f"proxy = {curl_quote(proxy)}")
     try:
         r = subprocess.run([curl, "-K", "-"], input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=45)
     except (OSError, subprocess.SubprocessError):
@@ -1218,15 +1230,33 @@ def helper_headers(srv):
     return (head or None), (None if head else tr("why_helper_out"))
 
 
-def proxy_env():
-    """Does this machine reach the network through a proxy: a proxy variable of the process, or of the env of Claude
-    Code's settings.json (what the sessions' programs inherit). Names only - the address is never read out."""
-    names = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
-    if any(os.environ.get(k) for k in names):
-        return True
+PROXY_NAMES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+
+
+def proxy_envs():
+    """Where this machine's proxy is named: the process's variables, then the env of Claude Code's settings.json (what the
+    sessions' programs inherit)."""
     base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
     env = (read_json(os.path.join(base, "settings.json")) or {}).get("env")
-    return isinstance(env, dict) and any(env.get(k) for k in names)
+    return os.environ, env if isinstance(env, dict) else {}
+
+
+def proxy_env():
+    """Does this machine reach the network through a proxy."""
+    return any(env.get(k) for env in proxy_envs() for k in PROXY_NAMES)
+
+
+def proxy_for(url):
+    """The proxy address for this server, or None: no proxy, the machine itself, or NO_PROXY names the server. The address
+    may hold a password: it goes only into curl's config on stdin (curl_status), never into a log, state or a text."""
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.hostname in LOCAL_HOSTS:
+        return None
+    envs = proxy_envs()
+    skip = ",".join(str(env[k]) for env in envs for k in ("NO_PROXY", "no_proxy") if env.get(k))
+    if skip and urllib.request.proxy_bypass_environment(parts.netloc, {"no": skip}):
+        return None
+    return next((str(env[k]) for env in envs for k in PROXY_NAMES if env.get(k)), None)
 
 
 def session_failed(name, hub_st):
