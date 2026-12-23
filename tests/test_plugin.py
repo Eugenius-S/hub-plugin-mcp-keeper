@@ -17,6 +17,7 @@ import main  # noqa: E402
 REAL_GET, REAL_PROCESSES, REAL_SLEEP = getattr(main, "mcp_get", None), main.processes, time.sleep   # before any patch
 REAL_PROBE = main.probe
 REAL_CURL = main.curl_status
+REAL_PROBE_OPEN = main.probe_open
 
 NOW = 2_000_000_000.0
 
@@ -919,6 +920,87 @@ class FirstLogin(Base):
         self.run_once()
         posts = [d["text"] for t, d in self.facts if t == "ext.post"]
         self.assertTrue(posts and "never logged in" in posts[-1], posts)
+
+
+class Anonymous(Base):
+    """A server without a stored login (0.15.5): only a 401 asks for a login. A 403 is a refusal of the address (a public
+    server behind a bad network exit), and one 401 of a server that used to answer without a login is no news yet."""
+
+    PUB = "https://pub.example/mcp"
+
+    def setUp(self):
+        super().setUp()
+        write(os.path.join(TMP, "claude", ".claude.json"), {"mcpServers": {"pub": {"type": "http", "url": self.PUB}}})
+        self.addCleanup(os.unlink, os.path.join(TMP, "claude", ".claude.json"))
+        for p in (mock.patch.object(main, "probe_open", REAL_PROBE_OPEN),   # only the network answer is faked
+                  mock.patch.object(main, "probe_with", lambda url, head: self.answer(url))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.config({}, plugin={"cover": True})
+        self.at = NOW
+
+    def pub(self, code):
+        """One more pass, the server answering an initialize without a login with `code`; -> its row."""
+        self.probes[self.PUB] = (True, 200) if code == 200 else (False, code) if code else (None, None)
+        self.at += 900
+        return self.run_once(self.at)["servers"]["pub"]
+
+    def told(self):
+        return [m["text"] for m in self.dev() if "pub" in m["text"]] + [n["text"] for n in self.notes()]
+
+    def sessions_wait(self):
+        self.hub["sessions"]["sleepy"]["info"]["mcp_auth"] = ["pub"]
+
+    def test_an_open_server_answering_403_is_no_news(self):
+        self.assertEqual(self.pub(200)["state"], "ok")
+        for _ in range(3):
+            self.assertUnclear(self.pub(403))
+            self.assertEqual(self.told(), [])
+        self.assertEqual(self.pub(200)["state"], "ok")
+
+    def test_a_403_of_a_server_never_seen_open_is_no_first_login(self):
+        self.assertUnclear(self.pub(403))
+        self.assertEqual(self.told(), [])
+
+    def test_a_401_of_a_server_never_seen_open_is_first_at_once(self):
+        self.assertEqual(self.pub(401)["state"], "first")
+        self.assertEqual(len(self.told()), 1)
+
+    def test_an_open_server_is_first_only_when_the_next_pass_gets_401_too(self):
+        self.pub(200)
+        self.assertUnclear(self.pub(401))   # the retries of one pass are one look
+        self.assertEqual(self.told(), [])
+        self.assertEqual(self.pub(401)["state"], "first")
+        self.assertEqual(len(self.told()), 1)
+        self.assertEqual(self.pub(401)["state"], "first")
+
+    def test_two_401_with_another_answer_between_are_not_in_a_row(self):
+        self.pub(200)
+        for between in (200, 403, None):
+            self.assertUnclear(self.pub(401), between)
+            self.pub(between)
+        self.assertUnclear(self.pub(401))
+        self.assertEqual(self.told(), [])
+
+    def test_a_403_while_sessions_wait_is_later_for_a_server_seen_open(self):
+        self.pub(200)
+        self.sessions_wait()
+        self.assertUnclear(self.pub(403))
+        self.assertEqual(self.told(), [])
+
+    def test_sessions_waiting_keep_first_at_once_on_401(self):
+        self.pub(200)
+        self.sessions_wait()
+        self.assertEqual(self.pub(401)["state"], "first")
+
+    def test_sessions_waiting_keep_first_at_once_on_no_answer(self):
+        self.pub(200)
+        self.sessions_wait()
+        self.assertEqual(self.pub(None)["state"], "first")
+
+    def test_sessions_waiting_on_a_server_never_seen_open_are_first_on_403_too(self):
+        self.sessions_wait()
+        self.assertEqual(self.pub(403)["state"], "first")
 
 
 class Design(Base):
@@ -2456,7 +2538,7 @@ class CoreDoesIt(Base):
 class Manifest(unittest.TestCase):
     def test_version_and_wording(self):
         m = read(os.path.join(ROOT, "hub-plugin.json"))
-        self.assertEqual(m["version"], "0.15.3")
+        self.assertEqual(m["version"], "0.15.5")
         self.assertEqual(m["hub"], "^1.31")   # the core's mcpwatch: reconnect, strip, sign-in
         text = json.dumps(m, ensure_ascii=False).lower()
         self.assertNotIn("live", text.replace("deliver", ""))

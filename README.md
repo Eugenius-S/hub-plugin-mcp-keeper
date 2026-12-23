@@ -79,6 +79,9 @@ network without sleep (the idle loop looks at the clock every 30 s, at the netwo
 - A server never logged in is never an alarm. When sessions wait for its login, the view shows it as "never logged
   in" and the Hub Developer gets one line with one `hub mcp login` per server, once per server (again after 14 days
   while it stays so; 0.12.0 - it was every day, and each line woke the session for nothing).
+- Without a stored login only a 401 means "asks for a login". A 403 refuses where the request came from (a public server
+  behind a bad network exit): "check later". A server that used to answer without a login is "never logged in" only when
+  the next pass gets 401 too (sessions waiting for its login: at once, unless the answer is 403) (0.15.5).
 
 ## Cover: every login of the machine (off by default)
 

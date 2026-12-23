@@ -113,6 +113,7 @@ DESIGN_BACKUP = "hub-mcp-keeper-design"   # the keeper's own keychain item: its 
 DESIGN_AHEAD = 1800       # the design access is refreshed when it has less than this left (Claude Code waits to 5 min)
 DESIGN_FAILS = 3          # failed design exchanges a day, then none until the day is over
 UA = "hub-mcp-keeper (mcp-remote compatible)"   # Cloudflare answers 403 "1010" to Python-urllib
+DENIED = "denied"         # probe_open: a 403 - not a request to log in
 HELPER_TIMEOUT = 30       # a headersHelper run over this is killed: "later"
 STATES = ("ok", "lost", "later", "first", "skip")
 HOLDERS = ("claude", "headers", "conduit", "auth-keeper", "mcp-remote", "program", "none", "local")
@@ -1166,9 +1167,27 @@ def remote_tokens(url):
 
 
 def probe_open(url):
-    """Does the server answer an initialize without any login: True (2xx) / False (401, 403) / None."""
+    """Does the server answer an initialize without any login: True (2xx) / False (401: it asks for a login) / DENIED
+    (403: a refusal of where the request came from, a public server gives it behind a bad network exit) / None."""
     ok, code = probe_with(url, {"User-Agent": UA})
-    return True if ok and code and code < 300 else False if ok is False else None
+    if ok and code and code < 300:
+        return True
+    return DENIED if code == 403 else False if ok is False else None
+
+
+def anonymous(st, name, url):
+    """probe_open() for a server without a stored login; anything but a 401 ends its row of refusals (see once_more)."""
+    ok = probe_open(url) if url else None
+    if ok is not False:
+        st.get("refused", {}).pop(name, None)
+    return ok
+
+
+def once_more(st, name):
+    """True - a 401 of a server that used to answer without a login was seen by one pass only: no news yet. The mark holds
+    the pass that saw it first (st["at"]), so the retries of a pass are one look."""
+    at = st.get("at") or 0
+    return st.setdefault("refused", {}).setdefault(name, at) == at
 
 
 def expand(value):
@@ -1394,6 +1413,7 @@ def checkup(conf, now, st, hub, hub_st, only=None):
     and where it cannot tell (a hub catalog server) - of the hub's live sessions. A headers server - its helper runs
     and the server is asked with those headers. first - never logged in while sessions wait for it (not a loss)."""
     ignore, had, cover = conf["ignore"], set(st.get("had") or []), conf.get("cover")
+    seen_open = st.get("ok_at") or {}   # without a stored login and not in `had`: it answered anonymously
     blob = credentials()
     entries = oauth_entries(blob)
     out, logged = {}, []
@@ -1414,12 +1434,15 @@ def checkup(conf, now, st, hub, hub_st, only=None):
             elif session_verdict(name, hub_st, live=False) == "auth":   # sessions wait for a login
                 # an open server (an initialize without a login is answered) has no login to make: the word of the
                 # sessions comes from a failed OAuth discovery (e.g. a registration 404), not from a 401
-                ok = probe_open(url) if url else None
-                out[name] = ({"state": "ok", "by": "none"} if ok
+                ok = anonymous(st, name, url)
+                out[name] = ({"state": "ok", "by": "none"} if ok is True
+                             else {"state": "later", "by": by} if ok == DENIED and name in seen_open
                              else {"state": "first", "why": tr("why_first"), "fix": fix, "by": by})
             elif cover and url:   # every server of the machine: one that needs no login, or one never logged in
-                ok = probe_open(url)
-                out[name] = ({"state": "ok", "by": "none"} if ok   # answers an initialize without a login: connected, nothing to press
+                ok = anonymous(st, name, url)
+                if ok is False and name in seen_open and once_more(st, name):
+                    ok = None
+                out[name] = ({"state": "ok", "by": "none"} if ok is True   # answers an initialize without a login: connected, nothing to press
                              else {"state": "first", "why": tr("why_first"), "fix": fix, "by": by} if ok is False
                              else {"state": "later", "by": by})
             continue   # never logged in and nobody waits: a login nobody made is no loss
