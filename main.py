@@ -63,6 +63,8 @@ timezone); hub.json mcp_auth_ignore is honoured too.
 """
 import datetime, glob, hashlib, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
+from tail import Tail, posted
+
 KEY = os.environ.get("HUB_EXTENSION") or "mcp-keeper"   # hub.json extensions key: <account>:mcp-keeper from the market
 NAME = KEY.split(":")[-1]                                # channel and fact name
 STATE = os.environ.get("HUB_STATE_DIR") or os.path.expanduser("~/.hub-core")
@@ -1348,6 +1350,44 @@ def hub_state():
         return {"sessions": {}}
 
 
+def plugin_names(hub_st):
+    """The plugins' MCP servers the sessions name - the only thing served() takes from the state."""
+    return {n for s in (hub_st.get("sessions") or {}).values() for n in (s.get("info") or {}).get("mcp") or []
+            if isinstance(n, str) and n.startswith("plugin:")}
+
+
+class Watch:
+    """What login_watch needs to know without loading the hub's state on every look (12 loads a minute took a quarter of
+    a core on a big hub): whether the plugin channel has a new post, and the plugins' servers the sessions name."""
+
+    def __init__(self):
+        self.tail = Tail(os.path.join(STATE, "journal.jsonl"))
+        self.click = True     # a post not handled yet, or it cannot be told: the state is to be loaded
+        self.names = None     # as of the last load plus the events since; None - not known, load
+
+    def look(self):
+        lines = self.tail.look()
+        if lines is None:
+            self.click, self.names = True, None
+        for line in lines or ():
+            if posted(line, NAME):
+                self.click = True
+            elif self.names is not None and b'"session.info"' in line[:400] and b'"plugin:' in line:
+                try:
+                    self.names |= plugin_names({"sessions": {"": {"info": json.loads(line).get("data")}}})
+                except (ValueError, AttributeError, TypeError):
+                    self.names = None
+
+    def load(self):
+        """The state in full; an unreadable one (no sessions) settles nothing - the next look loads again."""
+        hub_st = hub_state()
+        self.names = plugin_names(hub_st) if hub_st.get("sessions") else None
+        return hub_st
+
+
+WATCH = Watch()
+
+
 def core_view(hub_st):
     """What the core of the hub already handles itself (Flagman 1.6: the "MCP waits for a login" strip, its own sign-in).
     None - an older core, nothing is handled for us, the plugin works as before. Else {"waits": servers some live
@@ -2367,10 +2407,15 @@ def fresh_step():
         rows = (st.get("status") or {}).get("servers")
         if not isinstance(rows, dict):
             return False   # no table yet: the first pass writes it
-        conf, hub_st = settings(), hub_state()
-        seen = set(st.get("fresh_seen") or [])
-        here = served(hub_st, conf.get("cover"))
-        new = {n for n in here if n not in rows and n not in seen and not ignored(n, conf["ignore"])}
+        conf, seen = settings(), set(st.get("fresh_seen") or [])
+
+        def look(hub_st):
+            here = served(hub_st, conf.get("cover"))
+            return here, {n for n in here if n not in rows and n not in seen and not ignored(n, conf["ignore"])}
+        if WATCH.names is not None and not look({"sessions": {"": {"info": {"mcp": sorted(WATCH.names)}}}})[1]:
+            return False
+        hub_st = WATCH.load()   # a new name, or the names are not known: by the state itself
+        here, new = look(hub_st)
         if not new:
             return False
         st["fresh_seen"] = sorted((seen | new) & set(here))   # asked once; a server that went away is forgotten
@@ -2391,11 +2436,21 @@ def fresh_step():
         LOCK.release()
 
 
+def click_step():
+    """login_step() when the plugin channel has a new post. The mark goes only after the step went through on a readable
+    state: a click is not lost to a failure."""
+    WATCH.look()
+    if WATCH.click:
+        hub_st = WATCH.load()
+        login_step(hub_st=hub_st)
+        WATCH.click = not hub_st.get("sessions")
+
+
 def login_watch():
     fresh_at = 0.0
     while True:
         try:
-            login_step()
+            click_step()
             if time.time() - fresh_at >= FRESH_EVERY:
                 fresh_at = time.time()
                 fresh_step()

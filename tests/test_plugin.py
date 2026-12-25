@@ -1728,6 +1728,101 @@ class ViewAdd(Base):
         self.assertEqual(self.before, (read(os.environ["HUB_CONFIG"], raw=True), os.path.exists(main.claude_json())))
 
 
+class LoadsTheStateOnlyWhenNeeded(Base):
+    """The look every few seconds reads the new lines of the journal; the hub's whole state (tens of MB) is loaded only
+    on a post in the plugin channel or a new server."""
+
+    def setUp(self):
+        super().setUp()
+        self.n, self.loads, self.steps = 0, 0, 0
+        self.journal = os.path.join(main.STATE, "journal.jsonl")
+        os.makedirs(main.STATE, exist_ok=True)
+        self.hub["feeds"] = {main.NAME: []}
+        self.run_once()
+        self.append("core.started")
+        for p in (mock.patch.object(main, "hub_state", self.load), mock.patch.object(main, "WATCH", main.Watch())):
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertEqual(self.look(), 1)   # the first look: what was clicked before the start
+
+    def load(self):
+        self.loads += 1
+        return self.hub
+
+    def append(self, type_, end="\n", **data):
+        self.n += 1
+        with open(self.journal, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": self.n, "ts": NOW, "type": type_, "data": data}, separators=(",", ":")) + end)
+
+    def click(self, text, end="\n"):
+        self.append("ext.post", end, plugin=main.NAME, text=text, channel="cli", owner=True)
+        self.hub["feeds"][main.NAME].append({"id": f"p{self.n}", "by": "owner", "text": text, "ts": time.time()})
+
+    def look(self):
+        """One turn of login_watch with both steps; how many times the state was loaded."""
+        self.loads = 0
+        main.click_step()
+        main.fresh_step()
+        return self.loads
+
+    def test_idle_looks_do_not_load_it(self):
+        for _ in range(50):
+            self.append("turn.tool", text='"ext.post" ' + main.NAME)
+            self.append("session.info", mcp=["canva"])
+            self.assertEqual(self.look(), 0)
+
+    def test_a_click_is_handled_at_the_next_look(self):
+        self.click("reconnect nosuch")
+        self.assertEqual(self.look(), 1)
+        self.assertEqual(read(main.login_path())["rows"]["nosuch"]["state"], "fail")
+        self.assertEqual(self.look(), 0)
+
+    def test_a_click_still_being_written_is_not_lost(self):
+        self.click("reconnect nosuch", end="")
+        self.assertEqual(self.look(), 0)
+        with open(self.journal, "a") as f:
+            f.write("\n")
+        self.assertEqual(self.look(), 1)
+
+    def test_a_click_is_not_lost_to_an_unreadable_state(self):
+        self.click("reconnect nosuch")
+        hub, self.hub = self.hub, {"sessions": {}}
+        self.look()
+        self.hub = hub
+        self.assertEqual(self.look(), 1)
+        self.assertIn("nosuch", read(main.login_path())["rows"])
+
+    def test_a_click_is_not_lost_to_a_failed_step(self):
+        self.click("reconnect nosuch")
+        with mock.patch.object(main, "login_step", side_effect=OSError):
+            self.assertRaises(OSError, main.click_step)
+        self.assertEqual(self.look(), 1)
+        self.assertIn("nosuch", read(main.login_path())["rows"])
+
+    def test_a_rotated_journal_is_read_anew(self):
+        os.unlink(self.journal)
+        self.append("core.snapshot")
+        self.assertEqual(self.look(), 1)
+        self.assertEqual(self.look(), 0)
+
+    def test_a_plugins_server_a_session_brought_gets_its_row(self):
+        self.hub["sessions"]["worker"]["info"]["mcp"].append("plugin:x:new")
+        self.append("session.info", mcp=["canva", "plugin:x:new"])
+        self.assertEqual(self.look(), 1)
+        self.assertIn("plugin:x:new", main.load_state()["fresh_seen"])
+        self.append("session.info", mcp=["canva", "plugin:x:new"])
+        self.assertEqual(self.look(), 0)
+
+    def test_a_new_server_of_the_catalog_loads_it_once(self):
+        path = os.environ["HUB_CONFIG"]
+        cfg = read(path)
+        cfg["mcp"]["newsvc"] = {"server": {"type": "http", "url": "https://new.example/mcp"}}
+        write(path, cfg)
+        self.assertEqual(self.look(), 1)
+        self.assertIn("newsvc", read(os.environ["MCP_KEEPER_STATUS"])["servers"])
+        self.assertEqual(self.look(), 0)
+
+
 class ViewRemove(Base):
     """0.11.0 "Remove": the owner's post "remove <server>" -> `claude plugin uninstall` for a server of a Claude Code plugin,
     `claude mcp remove -s user` for one of ~/.claude.json. A hub catalog server, a project one and a read-only one have no
@@ -2655,7 +2750,7 @@ class CoreDoesIt(Base):
 class Manifest(unittest.TestCase):
     def test_version_and_wording(self):
         m = read(os.path.join(ROOT, "hub-plugin.json"))
-        self.assertEqual(m["version"], "0.15.6")
+        self.assertEqual(m["version"], "0.15.7")
         self.assertEqual(m["hub"], "^1.31")   # the core's mcpwatch: reconnect, strip, sign-in
         text = json.dumps(m, ensure_ascii=False).lower()
         self.assertNotIn("live", text.replace("deliver", ""))
